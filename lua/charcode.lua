@@ -8,19 +8,25 @@ local unpack = table.unpack or unpack
 local setmetatable = setmetatable
 local utf8 = require('utf8')
 
+local REPLACEMENT_CHAR = utf8.char(0xFFFD)
+
 local reverse_map_cache = setmetatable({}, { __mode = 'k' })
 local value_set_cache = setmetatable({}, { __mode = 'k' })
+
+-- collect utf-8 code points into arr; raises on invalid input (for pcall)
+local function collect_unicode_codepoints(ustring, arr)
+  local count = 0
+  for _, cp in utf8.codes(ustring) do
+    count = count + 1
+    arr[count] = cp
+  end
+end
 
 -- convert utf-8 string to unicode array
 local function utf8_string_to_unicode_array(ustring)
   local arr = {}
   if type(ustring) ~= 'string' then return arr end
-  local ok = pcall(function()
-    for _, cp in utf8.codes(ustring) do
-      arr[#arr + 1] = cp
-    end
-  end)
-  if not ok then return nil end
+  if not pcall(collect_unicode_codepoints, ustring, arr) then return nil end
   return arr
 end
 
@@ -42,14 +48,19 @@ local function is_extended_cjk(ch)
   (ch >= 0x2F800 and ch <= 0x2FA1F))      -- CJK Compatibility Ideographs Supplement
 end
 
--- if str contains extended cjk
-local function contains_extended_cjk(str)
-  local cpArray = utf8_string_to_unicode_array(str)
-  if not cpArray then return false end
-  for i = 1, #cpArray do
-    if is_extended_cjk(cpArray[i]) then return true end
+-- scan for an extended cjk code point; raises on invalid utf-8 (for pcall)
+local function scan_extended_cjk(ustring)
+  for _, cp in utf8.codes(ustring) do
+    if is_extended_cjk(cp) then return true end
   end
   return false
+end
+
+-- if str contains extended cjk
+local function contains_extended_cjk(str)
+  if type(str) ~= 'string' then return false end
+  local ok, found = pcall(scan_extended_cjk, str)
+  return ok and found
 end
 
 -- logic in librime/src/rime/gear/charset_filter.cc, CharsetFilter::FilterText
@@ -254,33 +265,24 @@ local emoji_ranges = {
   {0x1FADF,0x1FAEA}, {0x1FAEF,0x1FAF8}, {0xE0020,0xE007F},
 }
 
+-- lazily built set of emoji code points, for O(1) lookups
+local emoji_set = nil
+
 -- check if unicode char ch is emoji
 local function is_emoji(ch)
   if type(ch) ~= 'number' then return false end
-  local low, high = 1, #emoji_ranges
-  while low <= high do
-    local mid = floor((low + high) / 2)
-    local range = emoji_ranges[mid]
-    if ch < range[1] then
-      high = mid - 1
-    elseif ch > range[2] then
-      low = mid + 1
-    else
-      return true
+  local set = emoji_set
+  if set == nil then
+    set = {}
+    for i = 1, #emoji_ranges do
+      local range = emoji_ranges[i]
+      for codepoint = range[1], range[2] do
+        set[codepoint] = true
+      end
     end
+    emoji_set = set
   end
-  return false
-end
-
--- check if text is all emoji
-local function is_all_emoji(text)
-  if type(text) ~= 'string' or #text == 0 then return false end
-  local cpArray = utf8_string_to_unicode_array(text)
-  if not cpArray then return false end
-  for i = 1, #cpArray do
-    if not is_emoji(cpArray[i]) then return false end
-  end
-  return true
+  return set[ch] == true
 end
 
 -- number of bytes used by a native code
@@ -351,6 +353,63 @@ local function load_charset_map(charset)
   return map
 end
 
+local PARSE_ALL = { all = true }
+local PARSE_REJECT = { reject = true }
+local parsed_charset_cache = {}
+local parsed_charset_cache_size = 0
+local PARSED_CHARSET_CACHE_LIMIT = 16
+
+-- parse a charset expression once (cached):
+--   { all = true, bare_cjk = ... } when UTF-8 / CJK short-circuits,
+--   { reject = true } for unknown charsets or an empty expression,
+--   { set = <merged value set> } otherwise
+local function get_parsed_charsets(charsets)
+  local parsed = parsed_charset_cache[charsets]
+  if parsed then return parsed end
+  local first, merged
+  for name in charsets:gmatch('[^+]+') do
+    if normalize_charset_name(name) == 'CJK' then
+      parsed = PARSE_ALL
+      break
+    end
+    local map, special = load_charset_map(name)
+    if special == 'utf8' then
+      parsed = PARSE_ALL
+      break
+    elseif map == nil then
+      parsed = PARSE_REJECT
+      break
+    end
+    local values = get_value_set(map)
+    if first == nil then
+      first = values
+    elseif merged == nil then
+      merged = {}
+      for codepoint in pairs(first) do merged[codepoint] = true end
+      for codepoint in pairs(values) do merged[codepoint] = true end
+    else
+      for codepoint in pairs(values) do merged[codepoint] = true end
+    end
+  end
+  if parsed == nil then
+    if first == nil then
+      parsed = PARSE_REJECT
+    else
+      parsed = { set = merged or first }
+    end
+  end
+  if normalize_charset_name(charsets) == 'CJK' then
+    parsed = { all = true, bare_cjk = true }
+  end
+  if parsed_charset_cache_size >= PARSED_CHARSET_CACHE_LIMIT then
+    parsed_charset_cache = {}
+    parsed_charset_cache_size = 0
+  end
+  parsed_charset_cache[charsets] = parsed
+  parsed_charset_cache_size = parsed_charset_cache_size + 1
+  return parsed
+end
+
 -- return true if a charset name can be used by FilterText or the converters
 local function is_supported_charset(charset)
   if type(charset) ~= 'string' then return false end
@@ -370,9 +429,8 @@ end
 -- opts.on_invalid: "replace" (default), "passthrough", or "error"
 -- the second return value is false if any input could not be decoded
 local function native_string_to_utf8(nstr, charset, opts)
-  opts = opts or {}
-  local on_invalid = opts.on_invalid or 'replace'
-  local replacement = opts.replacement or utf8.char(0xFFFD)
+  local on_invalid = opts and opts.on_invalid or 'replace'
+  local replacement = opts and opts.replacement or REPLACEMENT_CHAR
   if type(nstr) ~= 'string' and type(nstr) ~= 'table' then return '', false end
   local map, special = load_charset_map(charset)
   if special == 'utf8' then
@@ -383,17 +441,6 @@ local function native_string_to_utf8(nstr, charset, opts)
   end
   assert(map, 'unsupported charset: ' .. tostring(charset))
   local result, length, i, ok = {}, #nstr, 1, true
-  local function invalid(byte1)
-    ok = false
-    if on_invalid == 'error' then
-      error(string.format('cannot decode byte 0x%02X with charset %s',
-        byte1, tostring(charset)), 0)
-    elseif on_invalid == 'passthrough' then
-      table_insert(result, utf8.char(byte1))
-    else
-      table_insert(result, replacement)
-    end
-  end
   while i <= length do
     local byte1 = native_byte(nstr, i)
     if byte1 == nil then break end
@@ -414,7 +461,15 @@ local function native_string_to_utf8(nstr, charset, opts)
     end
     i = i + 1
     if unicode == nil then
-      invalid(byte1)
+      ok = false
+      if on_invalid == 'error' then
+        error(string.format('cannot decode byte 0x%02X with charset %s',
+          byte1, tostring(charset)), 0)
+      elseif on_invalid == 'passthrough' then
+        table_insert(result, utf8.char(byte1))
+      else
+        table_insert(result, replacement)
+      end
     elseif type(unicode) == 'table' then
       for _, codepoint in ipairs(unicode) do
         table_insert(result, utf8.char(codepoint))
@@ -440,9 +495,8 @@ end
 -- opts.on_unmappable: "replace" (default), "drop", or "error"
 -- the second return value is false if any character could not be encoded
 local function native_string_from_utf8(ustr, charset, opts)
-  opts = opts or {}
-  local on_unmappable = opts.on_unmappable or 'replace'
-  local replacement = opts.replacement or '?'
+  local on_unmappable = opts and opts.on_unmappable or 'replace'
+  local replacement = opts and opts.replacement or '?'
   local map, special = load_charset_map(charset)
   if special == 'utf8' then return type(ustr) == 'string' and ustr or '', true end
   assert(map, 'unsupported charset: ' .. tostring(charset))
@@ -468,35 +522,28 @@ local function native_string_from_utf8(ustr, charset, opts)
   return table_concat(result), ok
 end
 
--- check if text is all in one of the combined charsets (per-character union)
-local function is_all_in_charsets(text, charsets, is_emoji_enabled)
-  if type(text) ~= 'string' or type(charsets) ~= 'string' then return false end
-  local unicode_array = utf8_string_to_unicode_array(text)
-  if not unicode_array then return false end
-  local value_sets = {}
-  for charset in charsets:gmatch('[^+]+') do
-    local map, special = load_charset_map(charset)
-    if special == 'utf8' or normalize_charset_name(charset) == 'CJK' then
-      -- UTF-8 and the explicit CJK mode never restrict the text
-      return true
-    elseif map == nil then
-      -- unknown charset names are rejected instead of silently allowing text
+-- scan helpers: run under pcall so invalid utf-8 results in false, not an error
+local function scan_valid_utf8(ustring)
+  for _ in utf8.codes(ustring) do end
+  return true
+end
+
+local function scan_charset(ustring, set, is_emoji_enabled)
+  for _, cp in utf8.codes(ustring) do
+    if not (is_emoji_enabled and is_emoji(cp)) and not set[cp] then
       return false
-    end
-    table_insert(value_sets, get_value_set(map))
-  end
-  if #value_sets == 0 then return false end
-  for i = 1, #unicode_array do
-    local codepoint = unicode_array[i]
-    if not (is_emoji_enabled and is_emoji(codepoint)) then
-      local found = false
-      for j = 1, #value_sets do
-        if value_sets[j][codepoint] then found = true; break end
-      end
-      if not found then return false end
     end
   end
   return true
+end
+
+local function scan_all_emoji(ustring)
+  local count = 0
+  for _, cp in utf8.codes(ustring) do
+    count = count + 1
+    if not is_emoji(cp) then return false end
+  end
+  return count > 0
 end
 
 -- FilterText, check if text all in charsets
@@ -506,9 +553,21 @@ local function FilterText(text, charsets, is_emoji_enabled)
   if type(charsets) ~= 'string' or #charsets == 0 then
     return CharsetFilterFilter_FilterText(text)
   end
-  if charsets:upper() == 'CJK' then return true end
-  if is_emoji_enabled and is_all_emoji(text) then return true end
-  return is_all_in_charsets(text, charsets, is_emoji_enabled)
+  local parsed = get_parsed_charsets(charsets)
+  -- bare CJK never decodes the text, matching the previous behaviour
+  if parsed.bare_cjk then return true end
+  if parsed.all then
+    return pcall(scan_valid_utf8, text)
+  end
+  if parsed.reject then
+    -- unknown charsets are rejected, except for all-emoji text which
+    -- short-circuits before the charset check
+    if not is_emoji_enabled then return false end
+    local ok, found = pcall(scan_all_emoji, text)
+    return ok and found
+  end
+  local ok, found = pcall(scan_charset, text, parsed.set, is_emoji_enabled)
+  return ok and found
 end
 
 -------------------------------------------------------------------------------------------

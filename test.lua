@@ -92,6 +92,22 @@ record(not pcall(conv_to_utf, string.char(0xA1), 'cp936', {on_invalid = 'error'}
 record(conv_from_utf(utf8.char(0x222A), 'cp932') == string.char(0x81, 0xBE),
   "cp932 reverse collision is deterministic")
 
+-- regression: cached charset parsing keeps the original precedence rules
+test_filtertext("😀", 'bigd5', true, true)
+test_filtertext("", 'bigd5', true, false)
+test_filtertext("😀A", 'bigd5', true, false)
+test_filtertext("中", 'utf8+bigd5', false, true)
+test_filtertext("中", 'bigd5+utf8', false, false)
+test_filtertext(string.char(0xFF), 'utf8', false, false)
+test_filtertext(string.char(0xFF), 'cjk', false, true)
+test_filtertext("中国人abc", 'gb2312+gbk', false, true)
+test_filtertext("中国人abc", 'gb2312+gbk', false, true)
+-- regression: emoji component table and range boundaries are exact
+test_filtertext("1", 'bigd5', true, true)
+test_filtertext("A", 'bigd5', true, false)
+test_filtertext(utf8.char(0x1F321), 'bigd5', true, true)
+test_filtertext(utf8.char(0x1F322), 'bigd5', true, false)
+
 -- gbk codes for 中国人abc
 local gbk = {0xd6, 0xd0, 0xb9, 0xfa, 0xc8, 0xcb, 0x61, 0x62, 0x63}
 local gbkBytes = string.char(unpack(gbk))

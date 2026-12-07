@@ -23,11 +23,11 @@ jobs:
     - name: Install dependencies
       run: sudo apt install -y lua5.4
 
-    - name: Run make dist
-      run: make
-      
-    - name: Run test
-      run: make test
+    - name: Build and test
+      run: make clean && make test
+
+    - name: Check data
+      run: make check-data
 
     - name: tar dist files
       run: tar -cvf dist.tar dist
